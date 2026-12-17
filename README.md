@@ -84,6 +84,7 @@ Both **NVIDIA Blackwell** (`SM100` / `SM103`) and **NVIDIA Hopper** (`SM90`) GPU
 
 - **Blackwell (recommended):** unlocks FlashInfer CuTe-DSL W4A8 MoE kernels, compiled FlashMLA SM100 sparse-MQA kernels, and cuDNN Frost GDP prefill for maximum throughput.
 - **Hopper:** runs MXFP4 routed experts through Humming kernels, sparse-MQA through Triton kernels, and GDP through FLA.
+- **Consumer Blackwell (`SM120` / `SM121`, e.g. DGX Spark, RTX PRO 6000), experimental:** takes the Hopper paths. Build with `TORCH_CUDA_ARCH_LIST="12.0;12.1"`.
 
 ### Software
 
