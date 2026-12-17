@@ -10,6 +10,30 @@ import torch
 import torch.nn.functional as F
 
 from vllm.platforms import current_platform
+from vllm.triton_utils import HAS_TRITON, tl, tldevice, triton
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _clamped_relu2_out_kernel(
+        x_ptr,
+        out_ptr,
+        num_elements,
+        scale,
+        inv_scale,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        offsets = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < num_elements
+        x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
+        clamped = (scale * tldevice.tanh(x * inv_scale)).to(out_ptr.dtype.element_ty)
+        relu = tl.maximum(0.0, clamped.to(tl.float32))
+        tl.store(
+            out_ptr + offsets,
+            (relu * relu).to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.config import (
@@ -135,6 +159,7 @@ _APPLY_MOE_ACTIVATIONS = frozenset(
         MoEActivation.GELU_NO_MUL,
         MoEActivation.GELU_TANH_NO_MUL,
         MoEActivation.RELU2_NO_MUL,
+        MoEActivation.CLAMPED_RELU2_NO_MUL,
     }
 )
 
@@ -411,6 +436,32 @@ def apply_moe_activation(
         else:
             F.relu(input, inplace=True)
             torch.square(input, out=output)
+    elif activation == MoEActivation.CLAMPED_RELU2_NO_MUL:
+        assert config.activation_clamped_relu2_limit is not None, (
+            "CLAMPED_RELU2_NO_MUL requires activation_clamped_relu2_limit"
+        )
+        scale = float(config.activation_clamped_relu2_limit)
+        if (
+            HAS_TRITON
+            and current_platform.is_cuda_alike()
+            and input.is_contiguous()
+            and output.is_contiguous()
+        ):
+            num_elements = input.numel()
+            if num_elements > 0:
+                block_size = 1024
+                _clamped_relu2_out_kernel[(triton.cdiv(num_elements, block_size),)](
+                    input,
+                    output,
+                    num_elements,
+                    scale,
+                    1.0 / scale,
+                    BLOCK_SIZE=block_size,
+                    num_warps=4,
+                )
+        else:
+            clamped = (scale * torch.tanh(input.float() / scale)).to(input.dtype)
+            torch.square(F.relu(clamped), out=output)
     else:
         raise ValueError(f"Unsupported FusedMoe activation: {activation}")
 

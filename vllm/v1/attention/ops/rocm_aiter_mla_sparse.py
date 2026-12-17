@@ -883,10 +883,8 @@ def rocm_fp8_paged_mqa_logits(
 
     # Block-flat (NORMAL) caches take the Triton path: C4A by ratio, others
     # by explicit cache_layout. Flash/DSv3.2 also skip insert but write SHUFFLE.
-    if (
-        (_ON_GFX950 or _ON_GFX942)
-        and block_size > 1
-        and (cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(compress_ratio))
+    if block_size > 1 and (
+        cache_layout == "NORMAL" or _indexer_k_is_c4a_block_flat(compress_ratio)
     ):
         if block_size % 64 == 0:
             return rocm_fp8_paged_mqa_logits_triton(
