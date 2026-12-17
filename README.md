@@ -71,7 +71,8 @@ curl -fsSL '<SIGNED_MANIFEST_URL>' -o flash-mxfp4-urls.txt && \
 
 The checkpoints use Mistral's consolidated format:
 
-- `consolidated.safetensors`: the weights
+- `consolidated-*-of-*.safetensors` and `consolidated.safetensors.index.json`: the
+  weights, in shards
 - `params.json`: the model configuration
 - `tekken.json`: the tokenizer
 
@@ -88,19 +89,22 @@ compiled in a full source build.
 ```bash
 git clone https://github.com/mistral/Mistral5-NemoChonk-Preview.git
 cd Mistral5-NemoChonk-Preview
-pip install -e . --no-build-isolation   # full CUDA build
-```
 
-`uv pip install -e . --no-build-isolation` works too, as long as it remains a
-source build. The CUDA build takes a while; set `MAX_JOBS` to limit parallel
-compile jobs if the machine runs out of memory.
+# Build tools (cmake, ninja, setuptools<81, setuptools-rust, torch, ...).
+# --no-build-isolation below builds against this environment, so install them first.
+pip install -r requirements/build/cuda.txt
 
-For Mistral 5 Flash's faster multi-GPU loading (see below), also install the
-Run:ai model streamer extra:
+# Compile for Blackwell only (B200/GB200 = 10.0, B300/GB300 = 10.3): much faster
+# than the default list of architectures.
+export TORCH_CUDA_ARCH_LIST="10.0;10.3"
 
-```bash
+# Full CUDA build, with the Run:ai model streamer used to load Flash quickly.
 pip install -e '.[runai]' --no-build-isolation
 ```
+
+`uv pip install` works for both steps too, as long as the second one stays a
+source build. The CUDA build takes a while; set `MAX_JOBS` to limit parallel
+compile jobs if the machine runs out of memory. A Rust toolchain is optional.
 
 > **Precompiled wheels.** With a precompiled vLLM build
 > (`VLLM_USE_PRECOMPILED=1`), the models still run correctly but fall back to
