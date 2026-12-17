@@ -1,90 +1,127 @@
-# Mistral 5 Nano and Mistral 5 Flash on vLLM (Mistral AI)
+<p align="center">
+  <a href="https://mistral.ai">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/mistral-logo-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="assets/mistral-logo-light.svg">
+      <img src="assets/mistral-logo-light.svg" alt="Mistral AI" height="72">
+    </picture>
+  </a>
+</p>
 
-This branch is a fork of [vLLM](https://github.com/vllm-project/vllm) maintained by
-Mistral AI. It adds the model code, quantization support and attention kernels
-needed to serve **Mistral 5 Nano** and **Mistral 5 Flash** with an
-OpenAI-compatible API.
+<h1 align="center">Mistral 5 — NemoChonk Preview on vLLM</h1>
 
-This guide covers what you need to run the models: hardware and software
-requirements, downloading the weights, building this branch, serving, querying, and
-known limitations.
+<p align="center">
+  <strong>Native vLLM serving engine for Mistral 5 Nano (95B-A7B) and Mistral 5 Flash (422B-A24B)</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Models-Nano%2095B--A7B%20%7C%20Flash%20422B--A24B-FF8205?style=flat-square" alt="Models">
+  <img src="https://img.shields.io/badge/Context-1M%20Tokens-FA500F?style=flat-square" alt="1M Context">
+  <img src="https://img.shields.io/badge/GPUs-Blackwell%20%26%20Hopper-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="Blackwell and Hopper">
+  <img src="https://img.shields.io/badge/Weights-MXFP4%20MoE%20%2B%20MTP-FFAF00?style=flat-square" alt="MXFP4 and MTP">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue?style=flat-square" alt="Apache 2.0"></a>
+</p>
+
+<br>
+
+<table align="center">
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/mistral-5-nano.gif" alt="Mistral 5 Nano" width="140"><br><br>
+      <strong>Mistral 5 Nano</strong><br>
+      <sub>95B total · 7B active · 1M context · Multimodal</sub><br>
+      <sub>~58 GiB MXFP4 · Runs on <strong>1× GPU</strong></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/mistral-5-flash.gif" alt="Mistral 5 Flash" width="140"><br><br>
+      <strong>Mistral 5 Flash</strong><br>
+      <sub>422B total · 24B active · 1M context · Multimodal</sub><br>
+      <sub>~241 GiB MXFP4 · Runs on <strong>2–4× Blackwell</strong> / <strong>4× H200</strong> / <strong>8× H100</strong></sub>
+    </td>
+  </tr>
+</table>
+
+<br>
+
+This repository is a [vLLM](https://github.com/vllm-project/vllm) fork maintained by **Mistral AI** with the model implementations, quantization kernels, and sparse attention kernels required to serve **Mistral 5 Nano** and **Mistral 5 Flash** through an OpenAI-compatible API.
+
+### Highlights
+
+- **Hybrid GDP + Sparse MQA architecture:** combines linear-attention throughput with sparse full-attention recall up to **1M tokens** (`1,048,576`).
+- **MXFP4 Mixture-of-Experts:** 512 routed experts (10 active + 1 shared) running on FlashInfer CuTe-DSL W4A8 kernels on **Blackwell** and Humming kernels on **Hopper**.
+- **Built-in 3-token MTP:** multi-token prediction speculative decoding drafter shipped directly inside the checkpoints.
+- **Native multimodal, reasoning & tools:** Pixtral vision encoder (native resolution up to 1540 px), configurable `reasoning_effort` (`low`, `high`, `max`), and native function calling.
+- **Zero-config quantization:** quantization schemes are auto-detected from the checkpoint metadata — no manual `--quantization` flag required.
+
+---
 
 ## Contents
 
 - [Requirements](#requirements)
-- [Download the weights](#download-the-weights)
-- [Build vLLM from this branch](#build-vllm-from-this-branch)
+- [Weights](#weights)
+- [Install](#install)
 - [Serve the models](#serve-the-models)
 - [Query the server](#query-the-server)
 - [Reference results](#reference-results)
 - [Known limitations](#known-limitations)
 - [License](#license)
 
+---
+
 ## Requirements
 
 ### Hardware
 
-| Model           | GPUs | Parallelism            |
-|-----------------|------|------------------------|
-| Mistral 5 Nano  | 1    | tensor parallel 1      |
-| Mistral 5 Flash | 4    | tensor parallel 4      |
+Both **NVIDIA Blackwell** (`SM100` / `SM103`) and **NVIDIA Hopper** (`SM90`) GPUs are supported.
 
-- **NVIDIA Blackwell only** (SM100 / SM103: B200, GB200, B300, GB300). The routed
-  experts of these checkpoints are stored in MXFP4 and run with the FlashInfer
-  CuTe-DSL W4A8 kernel (MXFP4 weights, MXFP8 activations), which needs Blackwell.
-- Hopper (H100 / H200) is **not supported** for these checkpoints yet.
+| Model | Params (Total / Active) | Checkpoint Size | Blackwell (`B200` / `GB200` / `B300` / `GB300`) | Hopper (`H100` / `H200`) |
+| --- | --- | --- | --- | --- |
+| **Mistral 5 Nano** | 95B / 7B | ~58 GiB | **1× GPU** (`TP=1`) | **1× H100 / H200** (`TP=1`) |
+| **Mistral 5 Flash** | 422B / 24B | ~241 GiB | **2× minimum**, **4× recommended** (`TP=4`) | **4× H200** (`TP=4`) or **8× H100** (`TP=8`) |
+
+- **Blackwell (recommended):** unlocks FlashInfer CuTe-DSL W4A8 MoE kernels, compiled FlashMLA SM100 sparse-MQA kernels, and cuDNN Frost GDP prefill for maximum throughput.
+- **Hopper:** runs MXFP4 routed experts through Humming kernels, sparse-MQA through Triton kernels, and GDP through FLA.
 
 ### Software
 
-- CUDA 13.x toolchain (tested with `nvcc` 13.2).
-- PyTorch 2.14 and FlashInfer 0.7.6.post1 (the versions this branch was tested with).
-- `git` (CMake fetches FlashMLA and CUTLASS during the build).
-- `mistral-common` >= 1.13.0 (installed with vLLM; tested with 1.13.1). The
-  released `tekken.json` uses tokenizer version v15 and keeps its image settings
-  under `"image"`.
-- `aria2c` and `curl` to download the weights.
+- **Python:** `>= 3.11, < 3.15`
+- **CUDA:** 13.x toolchain (`nvcc 13.2` tested; CUDA `>= 12.8` required for SM100 FlashMLA)
+- **Core stack:** PyTorch `2.14.0`, FlashInfer `0.7.6.post1`, `mistral-common >= 1.13.0` (`tekken.json` v15)
+- **Source-build prerequisites (for `--no-build-isolation`):** `git` plus `requirements/build/cuda.txt` (`cmake >= 3.26.1`, `ninja`, `setuptools >= 78.1.1,<81.0.0`, `setuptools-rust >= 1.9.0`, `torch`, ...)
 
-## Download the weights
+---
 
-Mistral AI distributes the weights through **signed download manifests**. The
-manifest URLs are time-limited and are sent to you separately; below they are
-written as `<SIGNED_MANIFEST_URL>`.
+## Weights
 
-Each manifest is a list of file URLs that `aria2c` downloads in parallel.
+If you're here, you've probably already found the BitTorrent magnets — nicely done (and remember to seed!).
 
-**Mistral 5 Nano** (~57 GB, MXFP4-packed):
+Once downloaded, each checkpoint directory should contain Mistral's sharded consolidated format:
 
-```bash
-curl -fsSL '<SIGNED_MANIFEST_URL>' -o nano-mxfp4-urls.txt && \
-  aria2c -i nano-mxfp4-urls.txt -d ./mistral-5-nano-mxfp4 \
-    -j 1 -x 4 -s 4 -k 64M --file-allocation=none --auto-file-renaming=false
+```text
+mistral-5-nano-mxfp4/                           # ~58 GiB (7 files)
+├── consolidated-00001-of-00004.safetensors
+├── ...
+├── consolidated-00004-of-00004.safetensors
+├── consolidated.safetensors.index.json
+├── params.json
+└── tekken.json
+
+mistral-5-flash-mxfp4/                          # ~241 GiB (16 files)
+├── consolidated-00001-of-00013.safetensors
+├── ...
+├── consolidated-00013-of-00013.safetensors
+├── consolidated.safetensors.index.json
+├── params.json
+└── tekken.json
 ```
 
-**Mistral 5 Flash** (~258 GB in 13 shards, MXFP4-packed experts, manifest
-`mistral-5-flash-mxfp4.aria2.txt`):
+---
 
-```bash
-curl -fsSL '<SIGNED_MANIFEST_URL>' -o flash-mxfp4-urls.txt && \
-  aria2c -i flash-mxfp4-urls.txt -d ./mistral-5-flash-mxfp4 \
-    -j 1 -x 4 -s 4 -k 64M --file-allocation=none --auto-file-renaming=false
-```
+## Install
 
-The checkpoints use Mistral's consolidated format:
+### Blackwell (build from source — recommended)
 
-- `consolidated-*-of-*.safetensors` and `consolidated.safetensors.index.json`: the
-  weights, in shards
-- `params.json`: the model configuration
-- `tekken.json`: the tokenizer
-
-Manifest URLs expire. If a download fails after the URLs have expired, request a
-fresh manifest from Mistral AI.
-
-## Build vLLM from this branch
-
-Build vLLM **from source**. This branch pins FlashMLA
-(`cmake/external_projects/flashmla.cmake`) to a commit with optimized SM100
-sparse-MQA attention kernels used by these models, and those kernels are only
-compiled in a full source build.
+This repository pins FlashMLA (`cmake/external_projects/flashmla.cmake`) to a commit with optimized **SM100 sparse-MQA** attention kernels that are only included in a source build.
 
 ```bash
 git clone https://github.com/mistral/Mistral5-NemoChonk-Preview.git
@@ -98,69 +135,97 @@ pip install -r requirements/build/cuda.txt
 # than the default list of architectures.
 export TORCH_CUDA_ARCH_LIST="10.0;10.3"
 
-# Full CUDA build, with the Run:ai model streamer used to load Flash quickly.
+# Full CUDA build, with the Run:ai model streamer extra for fast multi-GPU loading.
 pip install -e '.[runai]' --no-build-isolation
 ```
 
-`uv pip install` works for both steps too, as long as the second one stays a
-source build. The CUDA build takes a while; set `MAX_JOBS` to limit parallel
-compile jobs if the machine runs out of memory. A Rust toolchain is optional.
+- `uv pip install` works for both steps too, as long as the second one remains a source build.
+- Set `MAX_JOBS` (e.g. `MAX_JOBS=8`) if parallel CUDA compilation runs low on host RAM. A Rust toolchain is optional.
+- Omit `[runai]` (`pip install -e . --no-build-isolation`) if you only serve Mistral 5 Nano on 1 GPU.
 
-> **Precompiled wheels.** With a precompiled vLLM build
-> (`VLLM_USE_PRECOMPILED=1`), the models still run correctly but fall back to
-> slower Triton attention kernels. Check the server log at startup:
->
-> - optimized: `SPARSE_MQA runs vLLM's FlashMLA kernels on SM100.`
-> - fallback: `This vLLM build's FlashMLA has no sparse-MQA kernels; SPARSE_MQA runs its Triton kernels on SM100.`
+Check the server startup logs to confirm the compiled SM100 attention kernels are active:
+
+- **Optimized (source build):** `SPARSE_MQA runs vLLM's FlashMLA kernels on SM100.`
+- **Fallback (precompiled wheel):** `This vLLM build's FlashMLA has no sparse-MQA kernels; SPARSE_MQA runs its Triton kernels on SM100.`
+
+### Hopper (or quick start with precompiled binaries)
+
+On **Hopper (H100 / H200)**, sparse-MQA uses Triton kernels rather than SM100 FlashMLA, so you can skip the CUDA compilation step with `VLLM_USE_PRECOMPILED=1` (this also works on Blackwell if you want a fast setup using Triton sparse-MQA):
+
+```bash
+git clone https://github.com/mistral/Mistral5-NemoChonk-Preview.git
+cd Mistral5-NemoChonk-Preview
+pip install 'setuptools>=78.1.1,<81.0.0' 'setuptools-rust>=1.9.0,<1.14'
+VLLM_USE_PRECOMPILED=1 \
+VLLM_PRECOMPILED_WHEEL_COMMIT=5443de9e975463966b139b7d0432f074b3f0cfc2 \
+  pip install -e '.[runai]' --no-build-isolation
+```
+
+*(Pinning `VLLM_PRECOMPILED_WHEEL_COMMIT` matches the upstream vLLM base commit directly without fetching upstream git history or drifting to a newer nightly ABI. If you need a full source build on Hopper, install `requirements/build/cuda.txt` and build with `TORCH_CUDA_ARCH_LIST="9.0"`.)*
+
+---
 
 ## Serve the models
 
-**Mistral 5 Nano** (1 GPU):
+Both checkpoints auto-detect their quantization scheme from `params.json` and safetensors headers — no `--quantization` flag is needed.
+
+### Mistral 5 Nano (1× GPU)
 
 ```bash
-VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 vllm serve ./mistral-5-nano-mxfp4 \
-  --tokenizer-mode mistral --config-format mistral --load-format mistral \
-  --quantization mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts \
+vllm serve ./mistral-5-nano-mxfp4 \
+  --tokenizer-mode mistral \
+  --config-format mistral \
+  --load-format mistral \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+  --reasoning-parser mistral \
+  --tool-call-parser mistral \
+  --enable-auto-tool-choice \
   --max-model-len 1048576
 ```
 
-**Mistral 5 Flash** (4 GPUs):
+### Mistral 5 Flash (4× Blackwell or 4× H200)
+
+Adjust `--tensor-parallel-size` to your setup (`2` on 2× B200/B300, `4` on 4× B200/GB200/B300/GB300/H200, or `8` on 8× H100):
 
 ```bash
-VLLM_ALLOW_LONG_MAX_MODEL_LEN=1 vllm serve ./mistral-5-flash-mxfp4 \
-  --tokenizer-mode mistral --config-format mistral \
-  --load-format runai_streamer --model-loader-extra-config '{"distributed": true}' \
-  --quantization mistral_bf16_mxfp4_mxfp8_routed_experts \
+vllm serve ./mistral-5-flash-mxfp4 \
+  --tokenizer-mode mistral \
+  --config-format mistral \
+  --load-format runai_streamer \
+  --model-loader-extra-config '{"distributed": true}' \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 3}' \
+  --reasoning-parser mistral \
+  --tool-call-parser mistral \
+  --enable-auto-tool-choice \
   --tensor-parallel-size 4 \
   --max-model-len 1048576
 ```
 
-`--load-format runai_streamer` with `{"distributed": true}` speeds up loading large
-checkpoints across several GPUs.
+> [!TIP]
+> `--load-format runai_streamer` with `'{"distributed": true}'` speeds up multi-GPU checkpoint loading. If you did not install the `[runai]` extra, replace those two flags with `--load-format mistral`.
 
-Notes:
+### Serving notes
 
-- **KV cache:** defaults to `fp8_ds_mla` for these models. Override it with
-  `--kv-cache-dtype`.
-- **Context length:** the commands above serve the full 1M-token context
-  (`--max-model-len 1048576`). `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1` lets vLLM accept
-  a context longer than the one recorded in the checkpoint's `params.json`. At
-  1M, one GB300 holds the KV cache of about 27 full-length Nano requests, and
-  four hold about 19 Flash requests. Lower `--max-model-len` to save memory
-  for shorter workloads.
-- **MTP:** multi-token prediction (3 speculative tokens) is built into the
-  checkpoint and recommended.
-- **Expected startup messages:** lines like `Error parsing config ... model_type`
-  are harmless. vLLM prints them before falling back to `params.json`.
+- **Auto-detected quantization:** vLLM automatically selects `mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts` for Nano (MXFP8 trunk + MXFP4 routed experts) and `mistral_bf16_mxfp4_mxfp8_routed_experts` for Flash (BF16 trunk + MXFP4 routed experts).
+- **KV cache:** defaults to `fp8_ds_mla` (`block_size=64`) for both models to halve KV-cache memory and maximize throughput. Pass `--kv-cache-dtype bfloat16` if you prefer full-precision KV cache.
+- **1M context window:** at `--max-model-len 1048576`, 1× GB300 holds KV cache for ~27 concurrent full-length Nano requests, and 4× GB300 hold ~19 full-length Flash requests. Lower `--max-model-len` to free memory for higher concurrency (especially on 80 GB H100s). If you serve past a checkpoint's recorded `max_position_embeddings`, prefix the command with `VLLM_ALLOW_LONG_MAX_MODEL_LEN=1`.
+- **Multi-token prediction (MTP):** 3 speculative tokens are built into both checkpoints and recommended for lower latency.
+- **Reasoning & tool parsing:** `--reasoning-parser mistral` extracts `[THINK]...[/THINK]` traces into `message.reasoning` (omit it to keep reasoning inline inside `message.content`). `--tool-call-parser mistral --enable-auto-tool-choice` enables native OpenAI tool calling.
+- **Expected startup logs:** `Error parsing config ... model_type` lines during startup are harmless — vLLM logs them before falling back to `params.json`.
 
 The server listens on `http://localhost:8000` by default.
 
+---
+
 ## Query the server
 
-The server exposes the OpenAI-compatible API. The model name is the path passed
-to `vllm serve` unless you set `--served-model-name`.
+The server exposes an OpenAI-compatible API. The model ID is the path passed to `vllm serve` unless you set `--served-model-name`.
+
+> [!NOTE]
+> **Recommended sampling:** use `temperature=1.0` and `top_p=1.0` (the server defaults). Lower `top_p` values such as `0.95` increase the chance of endless generations.
+> **`reasoning_effort`:** accepts `"low"`, `"high"`, and `"max"` (defaults to `"low"` when omitted).
+
+### Quick `curl` check
 
 ```bash
 curl http://localhost:8000/v1/chat/completions \
@@ -174,50 +239,107 @@ curl http://localhost:8000/v1/chat/completions \
   }'
 ```
 
-- `reasoning_effort` accepts `low`, `high` and `max`; without it the model uses
-  `low`.
-- **Sampling:** use `temperature` 1.0 and `top_p` 1.0, which are also the server
-  defaults. Lower `top_p` values such as 0.95 make endless generations more
-  likely.
-- Unless a reasoning parser is configured, the model's reasoning appears inside
-  `content`, between `[THINK]` and `[/THINK]`, followed by the final answer.
+<details>
+<summary><strong>Python (OpenAI SDK) — Reasoning</strong></summary>
 
-**Image input** (Pixtral vision encoder):
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="EMPTY", base_url="http://localhost:8000/v1")
+model = client.models.list().data[0].id
+
+response = client.chat.completions.create(
+    model=model,
+    messages=[{"role": "user", "content": "How many primes are there below 100?"}],
+    extra_body={"reasoning_effort": "high"},  # "low", "high", or "max"
+    temperature=1.0,
+    top_p=1.0,
+)
+
+print("REASONING:\n", response.choices[0].message.reasoning)
+print("CONTENT:\n", response.choices[0].message.content)
+```
+
+</details>
+
+<details>
+<summary><strong>Vision (Pixtral vision encoder)</strong></summary>
 
 ```bash
 curl http://localhost:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "./mistral-5-nano-mxfp4",
-    "messages": [{"role": "user", "content": [
-      {"type": "text", "text": "Describe this image."},
-      {"type": "image_url", "image_url": {"url": "https://example.com/image.jpg"}}
-    ]}]
+    "messages": [{
+      "role": "user",
+      "content": [
+        {"type": "text", "text": "Describe this image."},
+        {"type": "image_url", "image_url": {"url": "https://example.com/image.jpg"}}
+      ]
+    }],
+    "temperature": 1.0,
+    "top_p": 1.0
   }'
 ```
 
+</details>
+
+<details>
+<summary><strong>Tool calling (Python OpenAI SDK)</strong></summary>
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="EMPTY", base_url="http://localhost:8000/v1")
+model = client.models.list().data[0].id
+
+tools = [{
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"],
+        },
+    },
+}]
+
+response = client.chat.completions.create(
+    model=model,
+    messages=[{"role": "user", "content": "What is the weather in Paris right now?"}],
+    tools=tools,
+    tool_choice="auto",
+    temperature=1.0,
+    top_p=1.0,
+)
+
+print(response.choices[0].message.tool_calls)
+```
+
+</details>
+
+---
+
 ## Reference results
 
-Indicative results with this branch, on GB300, tensor parallelism only,
-temperature 1.0, top_p 0.95 (before the `top_p` 1.0 recommendation), `reasoning_effort` high, MTP with 3 speculative
-tokens. The evaluation harness differs from the one behind Mistral AI's official
-numbers, so expect small differences.
+Indicative scores measured with this repository on GB300 (tensor parallelism only, `temperature=1.0`, `top_p=0.95` prior to the `top_p=1.0` recommendation, `reasoning_effort="high"`, MTP with 3 speculative tokens). Because this evaluation harness differs from Mistral AI's official benchmark pipeline, expect small variations.
 
-| Model           | GSM8K (avg@4) | AIME25 (avg@8) | AIME24 (avg@8) |
-|-----------------|---------------|----------------|----------------|
-| Mistral 5 Nano  | 97.0          | 94.2           | 96.7           |
-| Mistral 5 Flash | 97.6          | 93.8           | 99.2           |
+| Model | GSM8K (`avg@4`) | AIME25 (`avg@8`) | AIME24 (`avg@8`) |
+| --- | :---: | :---: | :---: |
+| **Mistral 5 Nano** | 97.0 | 94.2 | 96.7 |
+| **Mistral 5 Flash** | 97.6 | 93.8 | 99.2 |
+
+---
 
 ## Known limitations
 
-- **Blackwell only:** the MXFP4 checkpoints need SM100 / SM103 GPUs. Hopper is not
-  supported yet.
-- **Tensor parallelism only:** decode-context, data and expert parallelism have not
-  been validated with these models.
-- **Performance:** performance tuning is ongoing. Build from source to get the
-  optimized attention kernels (see [Build](#build-vllm-from-this-branch)).
+- **Tensor parallelism only:** decode-context, data, and expert parallelism have not been validated with these models yet.
+- **Ongoing performance tuning:** Blackwell gets peak throughput from source-built FlashMLA SM100 + CuTe-DSL W4A8 kernels; Hopper runs via Humming + Triton kernels and optimization is ongoing.
+
+---
 
 ## License
 
-This fork, like upstream [vLLM](https://github.com/vllm-project/vllm), is licensed
-under the Apache License 2.0. See [LICENSE](LICENSE).
+This fork, like upstream [vLLM](https://github.com/vllm-project/vllm), is licensed under the Apache License 2.0. See [LICENSE](LICENSE).
