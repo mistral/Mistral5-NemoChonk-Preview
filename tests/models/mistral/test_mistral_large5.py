@@ -1351,3 +1351,29 @@ def test_ml5_mtp_propagates_target_max_model_len(monkeypatch: pytest.MonkeyPatch
     assert observed["indexer_buf"] == 1_048_576 * (576 * 2 // 132) * 2
     assert vllm_config.model_config is target_model_config
     assert draft_model_config.max_model_len == 128_000
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("tokens", [1, 5, 6019])
+@pytest.mark.parametrize("lower_bound", [None, -20.0])
+def test_ml5_gdp_gates_match_reference(tokens: int, lower_bound: float | None):
+    """FLA's log decays and betas from one kernel, read from the strided slices of
+    the fused decay/beta projection, as computed op by op in float32."""
+    from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import gdp_gates
+
+    heads, householder = 10, 3
+    projection = 8 * torch.randn(
+        tokens, heads * (1 + householder), device="cuda", dtype=torch.bfloat16
+    )
+    decay, beta_logits = projection.split([heads, heads * householder], dim=-1)
+    beta_logits = beta_logits.unflatten(-1, (heads, householder))
+    a_log = torch.randn(heads, device="cuda")
+    dt_bias = torch.randn(heads, device="cuda")
+
+    log_decay, beta = gdp_gates(a_log, decay, dt_bias, beta_logits, lower_bound)
+
+    expected = -a_log.exp() * torch.nn.functional.softplus(decay.float() + dt_bias)
+    if lower_bound is not None:
+        expected = expected.clamp_min(lower_bound)
+    torch.testing.assert_close(log_decay, expected)
+    torch.testing.assert_close(beta, beta_logits.float().sigmoid())

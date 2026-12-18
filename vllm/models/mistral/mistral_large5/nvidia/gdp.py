@@ -12,7 +12,6 @@ import inspect
 import os
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import PreTrainedConfig
 
@@ -57,6 +56,7 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
+    gdp_gates,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
@@ -574,7 +574,7 @@ def gated_delta_net_decode_fp32_state(
 ) -> None:
     """`gated_delta_net_decode` over a float32 `ssm_state`, in FlashInfer's Cake
     Gated DeltaProduct kernel, which applies each token's updates without
-    expanding them into steps and computes the log decay (as `compute_log_decay`
+    expanding them into steps and computes the log decay (as `gdp_gates`
     does, lower bound included) and the beta sigmoid itself, in float32.
 
     Args:
@@ -582,7 +582,7 @@ def gated_delta_net_decode_fp32_state(
         k: [tokens, heads, num_householder, key_dim].
         v: [tokens, heads, num_householder, value_dim]: the kernel needs as many
             value heads as query/key heads.
-        decay: [tokens, heads] decay logits, as for `compute_log_decay`.
+        decay: [tokens, heads] decay logits, as for `gdp_gates`.
         beta_logits: [tokens, heads, num_householder] pre-sigmoid strengths.
         a_log: [heads] log decay base parameter.
         dt_bias: [heads] decay bias parameter.
@@ -667,18 +667,6 @@ def _warmup_prefill_shapes(
         shapes += [(num_sequences, length) for length in sorted(lengths)]
         num_sequences *= 2
     return shapes
-
-
-def compute_log_decay(
-    a_log: torch.Tensor,
-    decay: torch.Tensor,
-    dt_bias: torch.Tensor,
-    lower_bound: float | None,
-) -> torch.Tensor:
-    log_decay = -a_log.float().exp() * F.softplus(decay.float() + dt_bias)
-    if lower_bound is not None:
-        log_decay = log_decay.clamp_min(lower_bound)
-    return log_decay
 
 
 class MistralGDPAttention(GatedDeltaNetAttention):
@@ -931,9 +919,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self, decay: torch.Tensor, beta_logits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The log decays and update strengths of the FLA and cuDNN kernels."""
-        g = compute_log_decay(self.A_log, decay, self.dt_bias, self.decay_lower_bound)
         # In float32 as in training: in bf16, any beta above ~0.998 rounds to 1.
-        return g, beta_logits.float().sigmoid()
+        return gdp_gates(
+            self.A_log, decay, self.dt_bias, beta_logits, self.decay_lower_bound
+        )
 
     def _split_qkv(
         self, mixed_qkv: torch.Tensor
