@@ -648,33 +648,24 @@ class TestNoUnusedTokenizerAttr:
 
 
 class TestDropInfoCache:
-    def test_drop_info_cached_per_tokenizer_and_config(self, monkeypatch):
-        import vllm.parser.engine.streaming_parser_engine as spe
-
-        tokenizer = make_mock_tokenizer({"<unk>": 0}, special_tokens=["<unk>"])
+    def test_special_token_changes_invalidate_drop_rules(self):
+        tokenizer = make_mock_tokenizer(
+            {"<old>": 0, "<new>": 1}, special_tokens=["<old>"]
+        )
         config = _hermes_config()
-        build = spe._build_drop_info
-        calls = 0
 
-        def counting_build(cfg, tok):
-            nonlocal calls
-            calls += 1
-            return build(cfg, tok)
+        def parsed():
+            engine = StreamingParserEngine(config, tokenizer)
+            events = engine.feed("a<old>b<new>c", []) + engine.finish()
+            return "".join(e.value for e in events if e.type == EventType.TEXT_CHUNK)
 
-        monkeypatch.setattr(spe, "_build_drop_info", counting_build)
-        StreamingParserEngine(config, tokenizer)
-        StreamingParserEngine(config, tokenizer)
-        assert calls == 1
+        assert parsed() == "ab<new>c"
+        tokenizer.all_special_tokens = ["<new>"]
+        tokenizer.all_special_ids = [1]
+        assert parsed() == "a<old>bc"
 
-        StreamingParserEngine(_hermes_config(), tokenizer)
-        assert calls == 2
-
-        other_tokenizer = make_mock_tokenizer({"<unk>": 0}, special_tokens=["<unk>"])
-        StreamingParserEngine(config, other_tokenizer)
-        assert calls == 3
-
-    def test_drop_info_cache_handles_unhashable_tokenizer(self, monkeypatch):
-        import vllm.parser.engine.streaming_parser_engine as spe
+    def test_drop_info_cache_handles_unhashable_tokenizer(self):
+        from vllm.parser.engine.streaming_parser_engine import _get_drop_info
 
         class UnhashableTokenizer:
             __hash__ = None
@@ -684,20 +675,15 @@ class TestDropInfoCache:
             def get_vocab(self):
                 return {}
 
-        build = spe._build_drop_info
-        calls = 0
-
-        def counting_build(cfg, tok):
-            nonlocal calls
-            calls += 1
-            return build(cfg, tok)
-
-        monkeypatch.setattr(spe, "_build_drop_info", counting_build)
         config = _hermes_config()
         tokenizer = UnhashableTokenizer()
-        StreamingParserEngine(config, tokenizer)
-        StreamingParserEngine(config, tokenizer)
-        assert calls == 2
+        info = _get_drop_info(config, tokenizer)
+        assert info is not None
+        assert _get_drop_info(config, tokenizer) is info
+        assert _get_drop_info(_hermes_config(), tokenizer) is not info
+        tokenizer.all_special_ids = [7]
+        updated = _get_drop_info(config, tokenizer)
+        assert updated is not None and set(updated.extra_token_ids) == {7}
 
 
 class TestArgsResetOnReentry:
