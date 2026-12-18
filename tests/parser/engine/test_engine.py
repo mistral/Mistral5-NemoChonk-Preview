@@ -647,6 +647,59 @@ class TestNoUnusedTokenizerAttr:
         assert not hasattr(engine, "_tokenizer")
 
 
+class TestDropInfoCache:
+    def test_drop_info_cached_per_tokenizer_and_config(self, monkeypatch):
+        import vllm.parser.engine.streaming_parser_engine as spe
+
+        tokenizer = make_mock_tokenizer({"<unk>": 0}, special_tokens=["<unk>"])
+        config = _hermes_config()
+        build = spe._build_drop_info
+        calls = 0
+
+        def counting_build(cfg, tok):
+            nonlocal calls
+            calls += 1
+            return build(cfg, tok)
+
+        monkeypatch.setattr(spe, "_build_drop_info", counting_build)
+        StreamingParserEngine(config, tokenizer)
+        StreamingParserEngine(config, tokenizer)
+        assert calls == 1
+
+        StreamingParserEngine(_hermes_config(), tokenizer)
+        assert calls == 2
+
+        other_tokenizer = make_mock_tokenizer({"<unk>": 0}, special_tokens=["<unk>"])
+        StreamingParserEngine(config, other_tokenizer)
+        assert calls == 3
+
+    def test_drop_info_cache_handles_unhashable_tokenizer(self, monkeypatch):
+        import vllm.parser.engine.streaming_parser_engine as spe
+
+        class UnhashableTokenizer:
+            __hash__ = None
+            all_special_tokens = ["<unk>"]
+            all_special_ids = [0]
+
+            def get_vocab(self):
+                return {}
+
+        build = spe._build_drop_info
+        calls = 0
+
+        def counting_build(cfg, tok):
+            nonlocal calls
+            calls += 1
+            return build(cfg, tok)
+
+        monkeypatch.setattr(spe, "_build_drop_info", counting_build)
+        config = _hermes_config()
+        tokenizer = UnhashableTokenizer()
+        StreamingParserEngine(config, tokenizer)
+        StreamingParserEngine(config, tokenizer)
+        assert calls == 2
+
+
 class TestArgsResetOnReentry:
     """When leaving TOOL_ARGS and later re-entering (e.g. two tool
     calls), the entering-TOOL_ARGS block resets args tracking.  The
