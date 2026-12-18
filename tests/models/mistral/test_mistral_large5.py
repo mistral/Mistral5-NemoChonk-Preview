@@ -1127,6 +1127,26 @@ def test_ml5_blackwell_vit_defaults_to_torch_sdpa(monkeypatch: pytest.MonkeyPatc
     assert hopper.model_config.multimodal_config.mm_encoder_attn_backend is None
 
 
+def test_ml5_read_tensor_names_local_dir_without_runai(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+):
+    """Local checkpoint scans read safetensors headers without runai."""
+    from safetensors.torch import save_file
+
+    from vllm.models.mistral.mistral_large5.nvidia import fp8_scales
+
+    save_file(
+        {"weight": torch.zeros(1)},
+        str(tmp_path / "consolidated-00001-of-00001.safetensors"),
+    )
+
+    def fail_list_safetensors(*_args: Any, **_kwargs: Any) -> list[str]:
+        raise AssertionError("list_safetensors must not be called for local dirs")
+
+    monkeypatch.setattr(fp8_scales, "list_safetensors", fail_list_safetensors)
+    assert fp8_scales._read_tensor_names(str(tmp_path)) == frozenset({"weight"})
+
+
 def test_ml5_packed_mxfp4_auto_selects_without_user_quantization():
     """Packed MXFP4 checkpoints must auto-select the ML5 MXFP4 quant method when
     `--quantization` is omitted instead of being hijacked to `modelopt_mxfp8`."""
