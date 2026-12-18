@@ -1471,10 +1471,19 @@ class SparseAttnIndexer(CustomOp):
                 _UNPACK_SEQ_TRITON_KERNEL,
             )
 
-            pack_dtype = torch.uint8 if use_fp4_cache else current_platform.fp8_dtype()
+            emulate_fp8 = (
+                not use_fp4_cache
+                and current_platform.is_cuda()
+                and not current_platform.has_device_capability(89)
+            )
+            pack_dtype = (
+                torch.uint8
+                if (use_fp4_cache or emulate_fp8)
+                else current_platform.fp8_dtype()
+            )
             _PACK_SEQ_TRITON_KERNEL.register_warmup(
                 dtype=pack_dtype,
-                pad_value=0 if use_fp4_cache else -float("inf"),
+                pad_value=0 if (use_fp4_cache or emulate_fp8) else -float("inf"),
             )
             _UNPACK_SEQ_TRITON_KERNEL.register_warmup()
 
