@@ -67,13 +67,23 @@ impl HfTextBackend {
         generation_config_mode: GenerationConfigMode,
         override_generation_config: &Map<String, Value>,
     ) -> Result<Self> {
-        let tokenizer_config = load_tokenizer_config(files.tokenizer_config_path.as_deref())?;
+        let mut tokenizer_config = load_tokenizer_config(files.tokenizer_config_path.as_deref())?;
         let model_config = load_model_config(files.config_path.as_deref())?;
         let model_vocab_size = model_config.vocab_size()? as usize;
         let tokenizer = match &files.tokenizer {
             Some(tokenizer) => load_tokenizer(tokenizer, &model_config)?,
             None => Arc::new(UnavailableTokenizer::new(model_vocab_size)),
         };
+        if matches!(files.tokenizer.as_ref(), Some(TokenizerSource::Tekken(_))) {
+            if tokenizer_config.special_tokens.eos_token.is_none() {
+                tokenizer_config.special_tokens.eos_token =
+                    Some(NamedSpecialToken::Text("</s>".to_string()));
+            }
+            if tokenizer_config.special_tokens.bos_token.is_none() {
+                tokenizer_config.special_tokens.bos_token =
+                    Some(NamedSpecialToken::Text("<s>".to_string()));
+            }
+        }
         let generation_config = load_generation_config(files.generation_config_path.as_deref())?;
         let (primary_eos_token_id, extra_eos_token_ids) = resolve_eos_token_ids(
             &tokenizer_config,

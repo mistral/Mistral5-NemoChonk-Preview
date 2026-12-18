@@ -176,7 +176,11 @@ impl ResolvedModelFiles {
         };
         let config_files = config_files.as_ref().unwrap_or(&model_files);
 
-        let config_path = config_files.get_required("config.json").await?;
+        let config_path = match config_files.get_required("config.json").await? {
+            Some(path) => Some(path),
+            None if hf_config.is_none() => config_files.get_required("params.json").await?,
+            None => None,
+        };
         if config_path.is_none()
             && let Some(source) = hf_config
         {
@@ -237,7 +241,7 @@ impl std::fmt::Display for RequiredFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Tokenizer => "supported tokenizer",
-            Self::Config => "config.json",
+            Self::Config => "config.json or params.json",
             Self::Nothing => "snapshot",
         })
     }
@@ -378,7 +382,10 @@ impl SourceFiles {
     async fn contains(&self, required: RequiredFile) -> Result<bool> {
         Ok(match required {
             RequiredFile::Tokenizer => self.tokenizer_file().await?.is_some(),
-            RequiredFile::Config => self.get_required("config.json").await?.is_some(),
+            RequiredFile::Config => {
+                self.get_required("config.json").await?.is_some()
+                    || self.get_required("params.json").await?.is_some()
+            }
             RequiredFile::Nothing => true,
         })
     }

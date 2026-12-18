@@ -480,7 +480,30 @@ class RustFrontendProcessManager:
                     "Python logging only, not to the Rust frontend's logs."
                 )
 
+        self._mistral_chat_template = None
         args_dict = rust_frontend_args(args, model_config)
+        tokenizer_mode = getattr(model_config, "tokenizer_mode", None)
+        model_path = getattr(model_config, "model", None)
+        if tokenizer_mode is None:
+            tokenizer_mode = getattr(args, "tokenizer_mode", None)
+            model_path = getattr(args, "model", None)
+        if tokenizer_mode == "mistral" and model_path:
+            from vllm.entrypoints.launchers.mistral_rust import (
+                MistralRustChatTemplate,
+            )
+
+            revision = getattr(model_config, "tokenizer_revision", None)
+            token = getattr(model_config, "hf_token", None)
+            self._mistral_chat_template = MistralRustChatTemplate(
+                model_path, revision=revision, token=token
+            )
+            args_dict["tokenizer_mode"] = "hf"
+            if not args_dict.get("chat_template"):
+                args_dict["chat_template"] = str(self._mistral_chat_template.path)
+            logger.info(
+                "Using Mistral chat template for the Rust frontend: %s",
+                self._mistral_chat_template.path,
+            )
         args_json = json.dumps(args_dict, sort_keys=True)
         cmd.extend(["--args-json", args_json])
 
@@ -494,6 +517,9 @@ class RustFrontendProcessManager:
         try:
             self._proc = subprocess.Popen(cmd, pass_fds=inherited_fds)
         except BaseException:
+            if self._mistral_chat_template is not None:
+                self._mistral_chat_template.cleanup()
+                self._mistral_chat_template = None
             for listener in self._listeners:
                 listener.cleanup()
             raise
@@ -519,10 +545,15 @@ class RustFrontendProcessManager:
         )
 
     def shutdown(self, timeout: float | None = None) -> None:
-        if self._finalizer.detach() is not None:
-            _shutdown_subprocesses_and_cleanup_listeners(
-                self.processes, self._listeners, timeout=timeout
-            )
+        try:
+            if self._finalizer.detach() is not None:
+                _shutdown_subprocesses_and_cleanup_listeners(
+                    self.processes, self._listeners, timeout=timeout
+                )
+        finally:
+            if self._mistral_chat_template is not None:
+                self._mistral_chat_template.cleanup()
+                self._mistral_chat_template = None
 
 
 class _SubprocessWrapper:
