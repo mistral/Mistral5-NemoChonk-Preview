@@ -166,6 +166,23 @@ def _fused_indexer_q_quant_scale_kernel(
             tl.store(topk_row + t_offs, neg_one, mask=t_offs < TOPK_TOKENS)
 
 
+def _fused_fp8_indexer_supported() -> bool:
+    """CUDA, and ROCm except gfx950.
+
+    On gfx950 the fused Q/K quant + NORMAL (block-flat) cache path faults the
+    GPU at engine warmup (HSA_STATUS_ERROR_MEMORY_FAULT, NemoChonk-Nano,
+    MI350X), so gfx950 keeps the unfused indexer, which writes the cache layout
+    its AITER paged-MQA kernels expect.
+    """
+    if current_platform.is_cuda():
+        return True
+    if current_platform.is_rocm():
+        from vllm.platforms.rocm import on_gfx950
+
+        return not on_gfx950()
+    return False
+
+
 def _ml5_indexer_q_quant_scale(
     q: torch.Tensor,
     weights: torch.Tensor,
@@ -626,7 +643,7 @@ class MistralLarge5Indexer(nn.Module):
         self.topk_indices_buffer = topk_indices_buffer
         self.use_fused_fp8 = (
             self.is_fp8
-            and current_platform.is_cuda_alike()
+            and _fused_fp8_indexer_supported()
             and self.head_dim == 128
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
         )
