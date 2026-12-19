@@ -144,6 +144,12 @@ class LogitsProcessor(PluggableLayer):
         embedding_bias: torch.Tensor | None,
     ) -> torch.Tensor:
         """Project hidden states through the lm_head, honoring head_dtype."""
+        if (scatter_logits := getattr(lm_head, "scatter_logits", None)) is not None:
+            # A pruned drafter head: project onto its rows, then widen.
+            if embedding_bias is not None:
+                raise ValueError("A pruned lm_head does not support embedding_bias.")
+            rows = self._apply_head(lm_head.rows, hidden_states, None)
+            return scatter_logits(rows)
         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
             return lm_head.quant_method.apply(
                 lm_head, hidden_states, bias=embedding_bias

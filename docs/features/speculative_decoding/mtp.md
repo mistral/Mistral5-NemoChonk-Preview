@@ -83,3 +83,12 @@ vllm serve XiaomiMiMo/MiMo-7B-Base \
   per lm_head weight, e.g. 0.6 or 0.35 GiB for a 248k x 2560 head; it is
   counted in the model weights, so with `--kv-cache-memory-bytes` leave room
   for it.
+- `"draft_vocab_file": "/path/to/ids.json"` in `--speculative-config` limits
+  what a drafter sharing the target's unquantized lm_head may propose to a
+  list of token ids (a JSON list, or `{"token_ids": [...]}`): each draft pass
+  then reads only those rows of the head instead of the whole vocabulary. The
+  target verifies with its full head, so outputs are unchanged; a token missing
+  from the list just cannot be drafted, which lowers the acceptance length.
+  Build the list from the model's own generations on your workload, e.g. the
+  most frequent tokens covering 99% of them. It cannot be combined with
+  `draft_lm_head_quantization`.

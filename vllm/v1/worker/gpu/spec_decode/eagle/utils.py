@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
 from typing import Literal
 
 import torch
@@ -8,6 +9,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig, replace
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    pruned_lm_head_copy,
     quantized_lm_head_copy,
 )
 from vllm.model_executor.model_loader import get_model
@@ -46,9 +48,11 @@ def share_target_lm_head(
     target_lm_head: nn.Module | None,
     quantization: Literal["fp8", "nvfp4"] | None,
     can_share: bool = True,
+    draft_vocab: torch.Tensor | None = None,
 ) -> nn.Module | None:
-    """Install the target lm_head, or its quantized copy, on a drafter that
-    shares it. Returns the installed head, or None if the drafter keeps its own.
+    """Install the target lm_head, or its quantized or pruned copy, on a drafter
+    that shares it. Returns the installed head, or None if the drafter keeps its
+    own.
     """
     if quantization is not None and getattr(
         draft_model, "quantizes_own_lm_head", False
@@ -61,19 +65,32 @@ def share_target_lm_head(
         and target_lm_head is not None
         and _should_share(draft_model, "has_own_lm_head", draft_lm_head, target_lm_head)
     ):
-        if quantization is not None:
+        if quantization is not None or draft_vocab is not None:
             raise ValueError(
-                "draft_lm_head_quantization needs a drafter that shares the "
-                "target lm_head."
+                "draft_lm_head_quantization and draft_vocab_file need a drafter "
+                "that shares the target lm_head."
             )
         return None
     head = target_lm_head
     if quantization is not None:
         head = quantized_lm_head_copy(target_lm_head, quantization)
+    if draft_vocab is not None:
+        head = pruned_lm_head_copy(head, draft_vocab)
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head
     return head
+
+
+def load_draft_vocab(path: str | None) -> torch.Tensor | None:
+    """The sorted token ids in `path`: a JSON list or {"token_ids": [...]}."""
+    if path is None:
+        return None
+    with open(path) as f:
+        ids = json.load(f)
+    if isinstance(ids, dict):
+        ids = ids["token_ids"]
+    return torch.tensor(sorted(set(ids)), dtype=torch.long)
 
 
 def get_target_lm_head(target_model: nn.Module, target_language_model: nn.Module):
@@ -143,6 +160,7 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
         eagle_model,
         get_target_lm_head(target_model, target_language_model),
         speculative_config.draft_lm_head_quantization,
+        draft_vocab=load_draft_vocab(speculative_config.draft_vocab_file),
     )
     if draft_head is not None:
         # MTP layers route logits through layer.shared_head.head, not
