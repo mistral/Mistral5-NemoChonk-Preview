@@ -131,6 +131,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "draft_temperature_scale",
     "dspark_draft_topk",
     "draft_lm_head_quantization",
+    "draft_vocab_file",
     "index_share_for_mtp_iteration",
     "xpress_topc",
     "speculator_options",
@@ -541,6 +542,13 @@ class SpeculativeConfig:
     activation scales on the platform's FP8 linear kernel; "nvfp4" is
     weight-only on the platform's W4A16 kernel. The target verifies with its
     own head, so only the acceptance length can change."""
+    draft_vocab_file: str | None = None
+    """JSON file with the token ids the drafter may propose, as a list or as
+    {"token_ids": [...]}, for EAGLE and MTP drafters that share the target
+    lm_head. The drafter scores only these rows of the head, so a draft pass
+    reads a fraction of a large-vocabulary head. The target verifies with its
+    own full head, so only the acceptance length can change. Not combinable
+    with draft_lm_head_quantization."""
     use_local_argmax_reduction: bool = False
     """Use vocab-parallel local argmax instead of all-gathering full logits
     for draft token generation. Reduces communication from O(vocab_size) to
@@ -758,6 +766,7 @@ class SpeculativeConfig:
             "code_revision",
             "index_share_for_mtp_iteration",
             "draft_lm_head_quantization",
+            "draft_vocab_file",
             "use_local_argmax_reduction",
             "prompt_lookup_max",
             "prompt_lookup_min",

@@ -2,10 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Online lm_head quantization: weight-only methods for the model's own
 lm_head, selected by a `quantization_config.targets` pattern naming it, and
-private quantized copies of an already-loaded lm_head for speculative-decoding
-drafters (`draft_lm_head_quantization`)."""
+private quantized (`draft_lm_head_quantization`) or pruned (`draft_vocab_file`)
+copies of an already-loaded lm_head for speculative-decoding drafters."""
 
 from abc import abstractmethod
+from collections.abc import Callable
+from functools import partial
 from itertools import chain
 from math import lcm
 from typing import ClassVar, Literal
@@ -312,9 +314,12 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: str) -> ParallelLMHead
     return head
 
 
-# Each quantized copy maps to the head it is derived from. Weak keys, and no
-# module attribute, so the copy never owns the source as a submodule.
-_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, str]] = WeakKeyDictionary()
+# Each derived copy maps to the head it is derived from and the function that
+# derives it. Weak keys, and no module attribute, so the copy never owns the
+# source as a submodule.
+_SOURCES: WeakKeyDictionary[
+    Module, tuple[ParallelLMHead, Callable[[ParallelLMHead], Module]]
+] = WeakKeyDictionary()
 
 
 def quantized_lm_head_copy(
@@ -332,7 +337,7 @@ def quantized_lm_head_copy(
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, quantization)
+    _SOURCES[head] = (lm_head, partial(_quantize_copy, quantization=quantization))
     logger.info(
         "Quantized a %s copy of the lm_head (%d x %d per rank).",
         quantization,
@@ -342,20 +347,85 @@ def quantized_lm_head_copy(
     return head
 
 
+class PrunedLMHead(Module):
+    """This rank's rows of `token_ids` in a vocab-parallel lm_head.
+
+    `LogitsProcessor` projects onto `rows` and scatters the result back to the
+    full shard, so every token outside `token_ids` gets a -inf logit.
+    """
+
+    def __init__(self, lm_head: ParallelLMHead, token_ids: torch.Tensor) -> None:
+        super().__init__()
+        si = lm_head.shard_indices
+        ids = token_ids.to(lm_head.weight.device)
+        ids = ids[(ids >= si.org_vocab_start_index) & (ids < si.org_vocab_end_index)]
+        self.register_buffer(
+            "local_ids", ids - si.org_vocab_start_index, persistent=False
+        )
+        self.rows = Module()
+        self.rows.quant_method = UnquantizedEmbeddingMethod()
+        self.rows.weight = Parameter(
+            lm_head.weight.data[self.local_ids], requires_grad=False
+        )
+        self.shard_indices, self.tp_size = si, lm_head.tp_size
+        self.num_shard_rows = lm_head.weight.shape[0]
+
+    def scatter_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        out = logits.new_full((*logits.shape[:-1], self.num_shard_rows), -torch.inf)
+        return out.index_copy_(-1, self.local_ids, logits)
+
+
+def _prune_copy(lm_head: ParallelLMHead, token_ids: torch.Tensor) -> PrunedLMHead:
+    if (
+        not isinstance(
+            lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+        )
+        or getattr(lm_head, "bias", None) is not None
+    ):
+        raise ValueError(
+            "draft_vocab_file needs an unquantized lm_head without bias; it "
+            "cannot be combined with draft_lm_head_quantization."
+        )
+    if token_ids.numel() == 0 or not 0 <= token_ids.min() <= token_ids.max() < (
+        lm_head.org_vocab_size
+    ):
+        raise ValueError(
+            f"draft_vocab_file needs token ids in [0, {lm_head.org_vocab_size})."
+        )
+    return PrunedLMHead(lm_head, token_ids)
+
+
+def pruned_lm_head_copy(
+    lm_head: ParallelLMHead, token_ids: torch.Tensor
+) -> PrunedLMHead:
+    """A copy of this rank's rows of `token_ids` in `lm_head`, for a drafter
+    that may only propose those tokens. Derived state like the quantized copies.
+    """
+    head = _prune_copy(lm_head, token_ids)
+    _SOURCES[head] = (lm_head, partial(_prune_copy, token_ids=token_ids))
+    logger.info(
+        "Pruned the drafter's lm_head to %d tokens (%d of %d rows on this rank).",
+        token_ids.numel(),
+        head.local_ids.numel(),
+        head.num_shard_rows,
+    )
+    return head
+
+
 @torch.no_grad()
 def refresh_quantized_lm_heads(model: Module) -> None:
-    """Re-derive the quantized lm_head copies in `model` from their source heads.
+    """Re-derive the lm_head copies in `model` from their source heads.
 
     Copies in place, so CUDA graphs keep pointing at valid tensors.
     """
     for module in model.modules():
         if module not in _SOURCES:
             continue
-        fresh = _quantize_copy(*_SOURCES[module])
-        for name, tensor in chain(
-            fresh.named_parameters(recurse=False), fresh.named_buffers(recurse=False)
-        ):
-            getattr(module, name).copy_(tensor)
+        source, derive = _SOURCES[module]
+        fresh = derive(source)
+        tensors = dict(chain(module.named_parameters(), module.named_buffers()))
+        for name, tensor in chain(fresh.named_parameters(), fresh.named_buffers()):
+            tensors[name].copy_(tensor)
 
 
 # (parent, attribute, copy) for each copy swapped out by share_source_lm_heads.
