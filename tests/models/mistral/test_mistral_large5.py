@@ -37,6 +37,7 @@ from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa import (
     MistralSparseMQABackend,
+    SparseMQAMetadataBuilder,
 )
 from vllm.transformers_utils.configs.mistral import (
     adapt_config_dict,
@@ -610,6 +611,67 @@ def test_ml5_kv_connector_and_ar_wide_geometry():
             _, cs, th = pick_geometry(hidden_size, num_tokens)
             assert cs in (1, 2, 4, 8)
             assert 32 <= th <= 1024 and th % 32 == 0
+
+
+def _ml5_sparse_mqa_builder(config, device):
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    spec = AttentionSpec(
+        block_size=64, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
+    )
+    return SparseMQAMetadataBuilder(spec, ["layer"], config, device)
+
+
+def test_ml5_sparse_mqa_draft_update_support(default_vllm_config):
+    device = torch.device("cpu")
+    builder = _ml5_sparse_mqa_builder(default_vllm_config, device)
+    assert builder.supports_draft_decode_metadata_update
+    default_vllm_config.parallel_config.decode_context_parallel_size = 2
+    dcp = _ml5_sparse_mqa_builder(default_vllm_config, device)
+    assert not dcp.supports_draft_decode_metadata_update
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA graph replay")
+def test_ml5_sparse_mqa_draft_metadata_update(default_vllm_config):
+    from vllm.v1.attention.backend import CommonAttentionMetadata
+
+    device = torch.device("cuda")
+    builder = _ml5_sparse_mqa_builder(default_vllm_config, device)
+    offsets = torch.arange(5, dtype=torch.int32, device=device)
+
+    def build():
+        return builder.build(
+            0,
+            CommonAttentionMetadata(
+                query_start_loc=offsets,
+                query_start_loc_cpu=offsets.cpu(),
+                seq_lens=torch.ones(4, dtype=torch.int32, device=device),
+                num_reqs=4,
+                num_actual_tokens=4,
+                max_query_len=1,
+                max_seq_len=1,
+                block_table_tensor=torch.zeros(4, 1, dtype=torch.int32, device=device),
+                slot_mapping=torch.arange(4, device=device),
+            ),
+        )
+
+    metadata = build()
+    builder.update_draft_decode_metadata(metadata)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        builder.update_draft_decode_metadata(metadata)
+    for live in (3, 2, 1, 0, 4):
+        offsets.copy_(torch.arange(5, device=device).clamp_max(live))
+        graph.replay()
+        # build() reuses the same backing buffer.
+        refreshed = metadata.token_to_req.clone()
+        assert torch.equal(refreshed, build().token_to_req)
+        assert refreshed.tolist() == list(range(live)) + [0] * (4 - live)
+
+    metadata.query_start_loc = None
+    offsets.zero_()
+    builder.update_draft_decode_metadata(metadata)
+    assert metadata.token_to_req.tolist() == [0, 1, 2, 3]
 
 
 # Model-variant coverage: behavior that differs between ML5 nano and flash, and
