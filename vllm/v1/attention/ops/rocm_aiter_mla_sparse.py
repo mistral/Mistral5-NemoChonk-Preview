@@ -1058,6 +1058,129 @@ def mqa_logits_module():
     return None
 
 
+@triton.jit
+def _fp8_mqa_logits_prefill_kernel(
+    q_ptr,  # fp8 [M, H, D]
+    k_ptr,  # fp8 [N, D]
+    k_scale_ptr,  # fp32 [N]
+    weights_ptr,  # fp32 [M, H]
+    ks_ptr,  # int32 [M]
+    ke_ptr,  # int32 [M]
+    out_ptr,  # fp32 [M, N]
+    stride_q_m,
+    stride_q_h,
+    stride_k_n,
+    stride_w_m,
+    stride_out_m,
+    N,
+    NUM_HEADS: tl.constexpr,
+    HEAD_PAD: tl.constexpr,
+    HEAD_SIZE: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    m = tl.program_id(0).to(tl.int64)
+    tile_n = tl.program_id(1).to(tl.int64)
+    n_start = tile_n * BLOCK_N
+    n_offs = n_start + tl.arange(0, BLOCK_N).to(tl.int64)
+    n_in_bounds = n_offs < N
+
+    ks = tl.load(ks_ptr + m).to(tl.int64)
+    ke = tl.load(ke_ptr + m).to(tl.int64)
+
+    # Skip tiles completely outside [ks, ke): write -inf directly.
+    if n_start >= ke or n_start + BLOCK_N <= ks:
+        tl.store(
+            out_ptr + m * stride_out_m + n_offs,
+            tl.full((BLOCK_N,), float("-inf"), dtype=tl.float32),
+            mask=n_in_bounds,
+        )
+        return
+
+    h_offs = tl.arange(0, HEAD_PAD).to(tl.int64)
+    h_mask = h_offs < NUM_HEADS
+    d_offs = tl.arange(0, HEAD_SIZE).to(tl.int64)
+
+    q = tl.load(
+        q_ptr + m * stride_q_m + h_offs[:, None] * stride_q_h + d_offs[None, :],
+        mask=h_mask[:, None],
+        other=0.0,
+    )
+    w = tl.load(
+        weights_ptr + m * stride_w_m + h_offs,
+        mask=h_mask,
+        other=0.0,
+    ).to(tl.float32)
+
+    k = tl.load(
+        k_ptr + n_offs[:, None] * stride_k_n + d_offs[None, :],
+        mask=n_in_bounds[:, None],
+        other=0.0,
+    )
+    sc = tl.load(k_scale_ptr + n_offs, mask=n_in_bounds, other=0.0).to(tl.float32)
+
+    # [BLOCK_N, HEAD_PAD] fp32 via native fp8 MFMA/WMMA
+    s = tl.dot(k, tl.trans(q)) * sc[:, None]
+    s = tl.maximum(s, 0.0) * w[None, :]
+    out = tl.sum(s, axis=1)
+
+    valid = n_in_bounds & (n_offs >= ks) & (n_offs < ke)
+    out = tl.where(valid, out, float("-inf"))
+    tl.store(out_ptr + m * stride_out_m + n_offs, out, mask=n_in_bounds)
+
+
+def rocm_fp8_mqa_logits_triton(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+) -> torch.Tensor:
+    """Memory-efficient Triton FP8 MQA logits for prefill without AITER.
+
+    Avoids materializing the [H, M, N] FP32 intermediate of
+    `fp8_mqa_logits_torch` (32x larger than [M, N], which OOMs on 32 GB GPUs
+    at long contexts).
+    """
+    k_fp8, scale = kv
+    M, H, D = q.shape
+    N = k_fp8.shape[0]
+    out = torch.empty((M, N), dtype=torch.float32, device=q.device)
+    if M == 0 or N == 0:
+        return out
+    q_c = q.contiguous()
+    k_c = k_fp8.contiguous()
+    sc_c = scale.reshape(-1).contiguous()
+    w_c = weights.contiguous()
+    ks_c = cu_seqlen_ks.contiguous()
+    ke_c = cu_seqlen_ke.contiguous()
+
+    BLOCK_N = 64
+    head_pad = max(16, triton.next_power_of_2(H))
+    grid = (M, triton.cdiv(N, BLOCK_N))
+    _fp8_mqa_logits_prefill_kernel[grid](
+        q_c,
+        k_c,
+        sc_c,
+        w_c,
+        ks_c,
+        ke_c,
+        out,
+        q_c.stride(0),
+        q_c.stride(1),
+        k_c.stride(0),
+        w_c.stride(0),
+        out.stride(0),
+        N,
+        NUM_HEADS=H,
+        HEAD_PAD=head_pad,
+        HEAD_SIZE=D,
+        BLOCK_N=BLOCK_N,
+        num_warps=4,
+        num_stages=1 if _ON_RDNA else 2,
+    )
+    return out
+
+
 def rocm_fp8_mqa_logits(
     q: torch.Tensor,
     kv: tuple[torch.Tensor, torch.Tensor],
@@ -1109,6 +1232,10 @@ def rocm_fp8_mqa_logits(
         fp8_mqa_logits = aiter_mqa_logits_module.fp8_mqa_logits
         return fp8_mqa_logits(
             q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke, clean_logits=False
+        )
+    elif q.is_cuda and q.shape[-1] in (64, 128, 256):
+        return rocm_fp8_mqa_logits_triton(
+            q, kv, weights, cu_seqlen_ks, cu_seqlen_ke
         )
     else:
         return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
