@@ -175,15 +175,18 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         else:
             normed_attn, residual = self.input_layernorm(hidden_states, residual)
 
-        shortcut_in = residual if self.has_shortcut else None
+        routed_in = (
+            self.mlp.shortcut_norm(residual)
+            if isinstance(self.mlp, MistralLatentMoE)
+            and self.has_shortcut
+            and self.mlp.shortcut_norm is not None
+            else None
+        )
         attn_out = self.self_attn(normed_attn)
         normed_ffn, residual = self.post_attention_layernorm(attn_out, residual)
 
         if isinstance(self.mlp, MistralLatentMoE):
-            if self.has_shortcut:
-                assert shortcut_in is not None and self.mlp.shortcut_norm is not None
-                routed_in = self.mlp.shortcut_norm(shortcut_in)
-            else:
+            if routed_in is None:
                 routed_in = normed_ffn
             routed_out, shared_out = self.mlp(normed_ffn, routed_in, routed_in)
             ffn_out = routed_out + shared_out
@@ -192,13 +195,17 @@ class MistralLarge5MTPDecoderLayer(nn.Module):
         return ffn_out, residual
 
 
+# Skip torch.compile on the 1-layer MTP head on ROCm to avoid an Inductor/RCCL
+# hang during profile_run. The backbone still uses full torch.compile +
+# FULL_DECODE_ONLY HIP graphs, and the MTP drafter still captures FULL graphs.
 @support_torch_compile(
+    enable_if=lambda vllm_config: not current_platform.is_rocm(),
     dynamic_arg_dims={
         "input_ids": 0,
         "positions": -1,
         "hidden_states": 0,
         "inputs_embeds": 0,
-    }
+    },
 )
 class MistralLarge5MTPModel(nn.Module):
     """Inner model container for `MistralLarge5MTP` (shares target embeds/buffer)."""

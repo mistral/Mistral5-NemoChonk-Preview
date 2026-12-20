@@ -3625,11 +3625,9 @@ class rocm_aiter_ops:
             if not current_platform.is_rocm():
                 return
 
-            from vllm.platforms.rocm import on_gfx950
-
-            # This op has self-contained Triton/C++ implementations on gfx950.
+            # This op has self-contained Triton/C++ implementations on ROCm.
             # Only its optional top-k fast path comes from aiter.
-            if on_gfx950() and not _OPS_REGISTERED:
+            if not _OPS_REGISTERED:
                 direct_register_custom_op(
                     op_name="rocm_aiter_sparse_attn_indexer",
                     op_func=rocm_aiter_sparse_attn_indexer,

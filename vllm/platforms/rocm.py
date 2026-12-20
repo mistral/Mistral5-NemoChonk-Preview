@@ -685,6 +685,8 @@ class RocmPlatform(Platform):
         "fp8_per_channel",
         "mxfp4_hadamard32",
         "lut_b_moe",
+        "mistral_bf16_mxfp4_mxfp8_routed_experts",
+        "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
         "nvfp4_per_token",
         "online",
         "gpt_oss_mxfp4",
